@@ -5,10 +5,10 @@ import plotly.graph_objects as go
 from sklearn.ensemble import RandomForestClassifier
 
 st.set_page_config(page_title="Forex AI Signals", page_icon="📈")
-st.title("📈 Forex AI - Daily Signals")
+st.title("📈 Forex AI - Live 5-Minute Signals")
 st.write(
-    "Daily Random Forest signals using Yahoo Finance history. "
-    "Trade levels are ATR-based estimates for analysis, not guaranteed prices."
+    "Random Forest predictions using five-minute Yahoo Finance candles. "
+    "Signals refresh every minute; the feed may be delayed."
 )
 
 pairs = {
@@ -88,8 +88,8 @@ def price_text(pair, value):
 def build_candle_chart(data, pair, levels, support, resistance, direction):
     candles = data.tail(100)
     last_candle = candles.index[-1]
-    forecast_start = last_candle + pd.offsets.BDay(1)
-    forecast_end = forecast_start + pd.offsets.BDay(1)
+    forecast_start = last_candle + pd.Timedelta(minutes=5)
+    forecast_end = forecast_start + pd.Timedelta(minutes=5)
 
     figure = go.Figure()
     figure.add_trace(
@@ -100,10 +100,10 @@ def build_candle_chart(data, pair, levels, support, resistance, direction):
             low=candles["Low"],
             close=candles["Close"],
             name=pair,
-            increasing_line_color="#159a8c",
-            increasing_fillcolor="#159a8c",
-            decreasing_line_color="#e05a5a",
-            decreasing_fillcolor="#e05a5a",
+            increasing_line_color="#20c978",
+            increasing_fillcolor="#20c978",
+            decreasing_line_color="#f04452",
+            decreasing_fillcolor="#f04452",
         )
     )
     for column, label, color in (
@@ -126,11 +126,17 @@ def build_candle_chart(data, pair, levels, support, resistance, direction):
         "Resistance": (resistance, "#8c969d", "dot"),
     }
     if levels:
+        direction_color = "#159a55" if direction == "BUY" else "#dc3545"
+        profit_fill = (
+            "rgba(21, 154, 85, 0.16)"
+            if direction == "BUY"
+            else "rgba(220, 53, 69, 0.16)"
+        )
         plotted_levels.update(
             {
-                "TP1": (levels["TP1"], "#21b6c3", "dash"),
-                "TP2": (levels["TP2"], "#21b6c3", "dash"),
-                "TP3": (levels["TP3"], "#21b6c3", "solid"),
+                "TP1": (levels["TP1"], direction_color, "dash"),
+                "TP2": (levels["TP2"], direction_color, "dash"),
+                "TP3": (levels["TP3"], direction_color, "solid"),
                 "ENTRY": (float(data["Close"].iloc[-1]), "#858a95", "dash"),
                 "STOP LOSS": (levels["Stop Loss"], "#f0a447", "solid"),
             }
@@ -147,7 +153,7 @@ def build_candle_chart(data, pair, levels, support, resistance, direction):
             x1=forecast_end,
             y0=profit_low,
             y1=profit_high,
-            fillcolor="rgba(33, 182, 195, 0.16)",
+            fillcolor=profit_fill,
             line={"width": 0},
             layer="below",
         )
@@ -166,7 +172,7 @@ def build_candle_chart(data, pair, levels, support, resistance, direction):
             y=(profit_low + profit_high) / 2,
             text=f"PREDICTED {direction}",
             showarrow=False,
-            bgcolor="rgba(33, 182, 195, 0.9)",
+            bgcolor=direction_color,
             font={"color": "white", "size": 11},
             borderpad=4,
         )
@@ -216,18 +222,26 @@ def build_candle_chart(data, pair, levels, support, resistance, direction):
     price_range = max(price_values) - min(price_values)
     padding = price_range * 0.08
     figure.update_layout(
-        title={"text": f"{pair} · Daily candles and prediction", "x": 0.01},
+        title={"text": f"{pair} · 5-minute candles and prediction", "x": 0.01},
         template="plotly_white",
         height=620,
         hovermode="x unified",
         margin={"l": 20, "r": 145, "t": 55, "b": 25},
-        legend={"orientation": "h", "x": 0, "y": 1.02},
+        legend={
+            "orientation": "h",
+            "x": 0,
+            "y": 1.02,
+        },
         xaxis={
             "type": "date",
-            "range": [candles.index[0], forecast_end + pd.offsets.BDay(3)],
+            "range": [
+                candles.index[0],
+                forecast_end + pd.Timedelta(minutes=20),
+            ],
             "rangeslider": {"visible": False},
             "showgrid": True,
             "gridcolor": "#eeeeee",
+            "tickformat": "%H:%M",
         },
         yaxis={
             "title": "Price",
@@ -240,25 +254,34 @@ def build_candle_chart(data, pair, levels, support, resistance, direction):
     return figure
 
 
-if st.button("🔄 Refresh signals"):
+@st.fragment(run_every="60s")
+def render_signals():
+    st.caption(
+        "Using the latest available five-minute candles; Yahoo Finance data can be "
+        "delayed. The chart and prediction refresh every 60 seconds."
+    )
     for name, ticker in pairs.items():
         with st.spinner(f"Analyzing {name}..."):
             raw_data = yf.download(
-                ticker, period="5y", interval="1d", auto_adjust=True
+                ticker,
+                period="5d",
+                interval="5m",
+                auto_adjust=True,
+                progress=False,
             )
             if raw_data.empty:
-                st.error(f"No daily price history was returned for {name}.")
+                st.error(f"No five-minute price history was returned for {name}.")
                 continue
             data = add_indicators(raw_data)
 
         if data.empty:
-            st.error(f"No usable daily price history was returned for {name}.")
+            st.error(f"No usable five-minute price history was returned for {name}.")
             continue
 
         labeled_data = data.dropna(subset=["Target"])
         split = int(len(labeled_data) * 0.8)
-        if split == 0 or split == len(labeled_data):
-            st.error(f"Not enough labeled history to evaluate {name}.")
+        if split < 2 or split >= len(labeled_data):
+            st.error(f"Not enough labeled minute history to evaluate {name}.")
             continue
 
         model = RandomForestClassifier(n_estimators=100, random_state=42)
@@ -286,12 +309,24 @@ if st.button("🔄 Refresh signals"):
         else:
             direction = "NO TRADE"
 
-        st.subheader(f"{name} — {direction}")
+        latest_time = data.index[-1]
+        next_entry_time = latest_time + pd.Timedelta(minutes=5)
+        signal_background = {
+            "BUY": "#159a55",
+            "SELL": "#dc3545",
+            "NO TRADE": "#d7d9de",
+        }[direction]
+        st.markdown(
+            f'<h3>{name} — <span style="background-color: {signal_background}; '
+            f'color: #111111; padding: 2px 8px; border-radius: 4px; '
+            f'display: inline-block;">{direction}</span></h3>',
+            unsafe_allow_html=True,
+        )
         st.caption(
-            f"Latest daily candle: {data.index[-1].date()} · "
-            f"Next-daily-candle probability: up {up_probability:.1%}, "
+            f"Latest available 5-minute candle: {latest_time:%Y-%m-%d %H:%M %Z} · "
+            f"Next-5-minute probability: up {up_probability:.1%}, "
             f"down {1 - up_probability:.1%} · "
-            f"Chronological holdout accuracy: {accuracy:.1%}"
+            f"Recent holdout accuracy: {accuracy:.1%}"
         )
 
         entry = float(latest["Close"])
@@ -327,14 +362,14 @@ if st.button("🔄 Refresh signals"):
         st.markdown(
             "\n".join(
                 [
-                    f"- **Short/medium trend:** {trend} "
+                    f"- **10 / 50-bar trend (5-minute candles):** {trend} "
                     f"(SMA 10: {price_text(name, latest['SMA_10'])}; "
                     f"SMA 50: {price_text(name, latest['SMA_50'])})",
                     f"- **Price vs EMA 20:** {ema_position} "
                     f"({price_text(name, latest['EMA_20'])})",
                     f"- **RSI (14):** {rsi:.1f} — {rsi_reading}",
-                    f"- **ATR (14):** {price_text(name, atr)} average daily range",
-                    f"- **20-day support / resistance:** "
+                    f"- **ATR (14):** {price_text(name, atr)} average 5-minute range",
+                    f"- **20-bar support / resistance (100 minutes):** "
                     f"{price_text(name, support)} / {price_text(name, resistance)}",
                     f"- **Model direction:** {direction} "
                     f"(BUY above 55%, SELL below 45%, otherwise no trade)",
@@ -345,17 +380,25 @@ if st.button("🔄 Refresh signals"):
         chart = build_candle_chart(data, name, levels, support, resistance, direction)
         st.plotly_chart(chart, use_container_width=True)
 
-        st.info(
-            "Timing: this model uses completed daily candles and forecasts the next "
-            "daily candle. Review the signal after the daily candle closes; the "
-            "reference entry is the latest close, not a live quote or guaranteed fill. "
-            "The app does not calculate an intraday entry time."
-        )
+        if levels:
+            st.info(
+                f"Entry window: the next 5-minute candle (about "
+                f"{next_entry_time:%H:%M %Z}) if the {direction} signal still applies. "
+                f"Reference entry is {price_text(name, entry)} from the latest candle; "
+                "it is not a guaranteed fill. Use the displayed stop loss and take "
+                "profits as levels to monitor. Reassess when the signal refreshes."
+            )
+        else:
+            st.info(
+                "No entry now: the model probability is between 45% and 55%. "
+                "Wait for a clearer signal on a later candle."
+            )
         st.caption(
             "TP1/TP2/TP3 are 1R/2R/3R from the reference entry, with 1R = 1.5 × "
-            f"ATR. Price values are rounded to {decimals} decimals. "
+            f"14-bar ATR on 5-minute candles. Price values are rounded to {decimals} decimals. "
             "Model probabilities and historical accuracy do not guarantee future results."
         )
         st.divider()
-else:
-    st.info("Select **Refresh signals** to train the models and view today's analysis.")
+
+
+render_signals()
