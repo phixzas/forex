@@ -1,6 +1,7 @@
 import streamlit as st
 import yfinance as yf
 import pandas as pd
+import plotly.graph_objects as go
 from sklearn.ensemble import RandomForestClassifier
 
 st.set_page_config(page_title="Forex AI Signals", page_icon="📈")
@@ -82,6 +83,161 @@ def make_trade_levels(entry, atr, direction):
 def price_text(pair, value):
     decimals = 3 if pair.endswith("JPY") else 5
     return f"{value:.{decimals}f}"
+
+
+def build_candle_chart(data, pair, levels, support, resistance, direction):
+    candles = data.tail(100)
+    last_candle = candles.index[-1]
+    forecast_start = last_candle + pd.offsets.BDay(1)
+    forecast_end = forecast_start + pd.offsets.BDay(1)
+
+    figure = go.Figure()
+    figure.add_trace(
+        go.Candlestick(
+            x=candles.index,
+            open=candles["Open"],
+            high=candles["High"],
+            low=candles["Low"],
+            close=candles["Close"],
+            name=pair,
+            increasing_line_color="#159a8c",
+            increasing_fillcolor="#159a8c",
+            decreasing_line_color="#e05a5a",
+            decreasing_fillcolor="#e05a5a",
+        )
+    )
+    for column, label, color in (
+        ("SMA_10", "SMA 10", "#3478c8"),
+        ("SMA_50", "SMA 50", "#8b69b0"),
+        ("EMA_20", "EMA 20", "#df8298"),
+    ):
+        figure.add_trace(
+            go.Scatter(
+                x=candles.index,
+                y=candles[column],
+                mode="lines",
+                name=label,
+                line={"color": color, "width": 1.4},
+            )
+        )
+
+    plotted_levels = {
+        "Support": (support, "#8c969d", "dot"),
+        "Resistance": (resistance, "#8c969d", "dot"),
+    }
+    if levels:
+        plotted_levels.update(
+            {
+                "TP1": (levels["TP1"], "#21b6c3", "dash"),
+                "TP2": (levels["TP2"], "#21b6c3", "dash"),
+                "TP3": (levels["TP3"], "#21b6c3", "solid"),
+                "ENTRY": (float(data["Close"].iloc[-1]), "#858a95", "dash"),
+                "STOP LOSS": (levels["Stop Loss"], "#f0a447", "solid"),
+            }
+        )
+
+        entry = float(data["Close"].iloc[-1])
+        target_three = levels["TP3"]
+        stop = levels["Stop Loss"]
+        profit_low, profit_high = sorted((entry, target_three))
+        risk_low, risk_high = sorted((entry, stop))
+        figure.add_shape(
+            type="rect",
+            x0=forecast_start,
+            x1=forecast_end,
+            y0=profit_low,
+            y1=profit_high,
+            fillcolor="rgba(33, 182, 195, 0.16)",
+            line={"width": 0},
+            layer="below",
+        )
+        figure.add_shape(
+            type="rect",
+            x0=forecast_start,
+            x1=forecast_end,
+            y0=risk_low,
+            y1=risk_high,
+            fillcolor="rgba(240, 164, 71, 0.20)",
+            line={"width": 0},
+            layer="below",
+        )
+        figure.add_annotation(
+            x=forecast_start + (forecast_end - forecast_start) / 2,
+            y=(profit_low + profit_high) / 2,
+            text=f"PREDICTED {direction}",
+            showarrow=False,
+            bgcolor="rgba(33, 182, 195, 0.9)",
+            font={"color": "white", "size": 11},
+            borderpad=4,
+        )
+    else:
+        plotted_levels["ENTRY"] = (
+            float(data["Close"].iloc[-1]),
+            "#858a95",
+            "dash",
+        )
+        figure.add_annotation(
+            x=forecast_start + (forecast_end - forecast_start) / 2,
+            y=float(data["Close"].iloc[-1]),
+            text="PREDICTION: NO TRADE",
+            showarrow=False,
+            bgcolor="rgba(133, 138, 149, 0.9)",
+            font={"color": "white", "size": 11},
+            borderpad=4,
+        )
+
+    for label, (value, color, dash) in plotted_levels.items():
+        figure.add_shape(
+            type="line",
+            x0=candles.index[0],
+            x1=forecast_end,
+            y0=value,
+            y1=value,
+            line={"color": color, "width": 1, "dash": dash},
+        )
+        figure.add_annotation(
+            x=forecast_end,
+            y=value,
+            text=f"{label} {price_text(pair, value)}",
+            showarrow=False,
+            xanchor="left",
+            bgcolor=color,
+            font={"color": "white", "size": 10},
+            borderpad=3,
+        )
+
+    price_values = [
+        float(candles["Low"].min()),
+        float(candles["High"].max()),
+        support,
+        resistance,
+        *levels.values(),
+    ]
+    price_range = max(price_values) - min(price_values)
+    padding = price_range * 0.08
+    figure.update_layout(
+        title={"text": f"{pair} · Daily candles and prediction", "x": 0.01},
+        template="plotly_white",
+        height=620,
+        hovermode="x unified",
+        margin={"l": 20, "r": 145, "t": 55, "b": 25},
+        legend={"orientation": "h", "x": 0, "y": 1.02},
+        xaxis={
+            "type": "date",
+            "range": [candles.index[0], forecast_end + pd.offsets.BDay(3)],
+            "rangeslider": {"visible": False},
+            "showgrid": True,
+            "gridcolor": "#eeeeee",
+        },
+        yaxis={
+            "title": "Price",
+            "side": "right",
+            "range": [min(price_values) - padding, max(price_values) + padding],
+            "showgrid": True,
+            "gridcolor": "#eeeeee",
+        },
+    )
+    return figure
 
 
 if st.button("🔄 Refresh signals"):
@@ -186,19 +342,8 @@ if st.button("🔄 Refresh signals"):
             )
         )
 
-        chart = data[["Close", "SMA_10", "SMA_50", "EMA_20"]].tail(100).copy()
-        chart = chart.rename(
-            columns={
-                "SMA_10": "SMA 10",
-                "SMA_50": "SMA 50",
-                "EMA_20": "EMA 20",
-            }
-        )
-        chart["Support (20d)"] = support
-        chart["Resistance (20d)"] = resistance
-        for label, value in levels.items():
-            chart[label] = value
-        st.line_chart(chart)
+        chart = build_candle_chart(data, name, levels, support, resistance, direction)
+        st.plotly_chart(chart, use_container_width=True)
 
         st.info(
             "Timing: this model uses completed daily candles and forecasts the next "

@@ -3,3 +3,4 @@ yfinance
 pandas
 joblib
 scikit-learn
+plotly
