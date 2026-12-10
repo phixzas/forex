@@ -71,14 +71,19 @@ def load_saved_model(pair):
 def load_or_retrain_model(pair, data):
     model_path = BASE_DIR / f"forex_model_{pair}.pkl"
     latest_candle = data.index[-1].isoformat()
+    model_load_error = None
 
     if model_path.exists():
-        model, accuracy, trained_through, training_rows = load_saved_model(pair)
-        if (
-            trained_through == latest_candle
-            and getattr(model, "n_features_in_", None) == len(features)
-        ):
-            return model, accuracy, training_rows, False
+        try:
+            model, accuracy, trained_through, training_rows = load_saved_model(pair)
+        except Exception as exc:
+            model_load_error = f"{type(exc).__name__}: {exc}"
+        else:
+            if (
+                trained_through == latest_candle
+                and getattr(model, "n_features_in_", None) == len(features)
+            ):
+                return model, accuracy, training_rows, False, None
 
     labeled_data = data.copy()
     next_close = labeled_data["Close"].shift(-1)
@@ -115,7 +120,7 @@ def load_or_retrain_model(pair, data):
     temporary_path = model_path.with_suffix(".pkl.tmp")
     joblib.dump(model_data, temporary_path)
     os.replace(temporary_path, model_path)
-    return model, accuracy, len(labeled_data), True
+    return model, accuracy, len(labeled_data), True, model_load_error
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -370,12 +375,17 @@ def render_signals():
                 if data.empty:
                     st.error(f"No usable daily Yahoo history for {name}.")
                     continue
-                model, saved_accuracy, training_rows, retrained = (
+                model, saved_accuracy, training_rows, retrained, model_load_error = (
                     load_or_retrain_model(name, data)
                 )
             except Exception as e:
                 st.error(f"Could not prepare the daily model for {name}: {e}")
                 continue
+            if model_load_error:
+                st.warning(
+                    f"The saved model for {name} could not be loaded "
+                    f"({model_load_error}); it was retrained from daily data."
+                )
 
         latest = data.iloc[-1]
 
