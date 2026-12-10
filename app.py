@@ -68,7 +68,7 @@ def load_saved_model(pair):
     return saved_model, None, None, None
 
 
-def load_or_retrain_model(pair, data):
+def load_or_retrain_model(pair, data, force_retrain=False):
     model_path = BASE_DIR / f"forex_model_{pair}.pkl"
     latest_candle = data.index[-1].isoformat()
     model_load_error = None
@@ -79,11 +79,12 @@ def load_or_retrain_model(pair, data):
         except Exception as exc:
             model_load_error = f"{type(exc).__name__}: {exc}"
         else:
-            if (
-                trained_through == latest_candle
-                and getattr(model, "n_features_in_", None) == len(features)
-            ):
-                return model, accuracy, training_rows, False, None
+            if not force_retrain:
+                if (
+                    trained_through == latest_candle
+                    and getattr(model, "n_features_in_", None) == len(features)
+                ):
+                    return model, accuracy, training_rows, False, None
 
     labeled_data = data.copy()
     next_close = labeled_data["Close"].shift(-1)
@@ -148,9 +149,6 @@ def load_history_yahoo(pair, yahoo_symbol):
         df.index = df.index.tz_convert("UTC")
 
     df = df[~df.index.duplicated(keep="first")].sort_index()
-    today_utc = pd.Timestamp.now(tz="UTC").date()
-    if not df.empty and df.index[-1].date() == today_utc:
-        df = df.iloc[:-1]
     return df
 
 def add_indicators(data):
@@ -363,8 +361,8 @@ def build_candle_chart(data, pair, levels, support, resistance, direction):
 def render_signals():
     st.caption(
         "Using your saved .pkl models with five years of daily Yahoo Finance candles. "
-        "Models retrain and overwrite their .pkl files when a new completed daily "
-        "candle arrives; data refreshes hourly."
+        "Models retrain and overwrite their .pkl files when a new latest available "
+        "daily candle arrives; data refreshes hourly."
     )
 
     for name, yahoo_symbol in pairs.items():
@@ -424,7 +422,7 @@ def render_signals():
             model_label += f" · holdout accuracy: {saved_accuracy:.1%}"
         model_status = "retrained now" if retrained else "current"
         st.caption(
-            f"Latest completed daily candle: {latest_time:%Y-%m-%d} · "
+            f"Latest available daily candle: {latest_time:%Y-%m-%d} · "
             f"Next-day probability: up {up_probability:.1%}, down {1 - up_probability:.1%} · "
             f"{model_label} ({model_status}, {training_rows:,} training candles) · "
             f"Candles: {len(data):,} · "
