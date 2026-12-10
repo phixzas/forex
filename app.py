@@ -1,16 +1,18 @@
-import pickle
+import os
 from pathlib import Path
 
+import joblib
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 import yfinance as yf
+from sklearn.ensemble import RandomForestClassifier
 
 st.set_page_config(page_title="Forex AI Signals", page_icon="📈")
-st.title("📈 Forex AI - 5-Minute Signals")
+st.title("📈 Forex AI - Daily Signals")
 st.write(
-    "Saved Random Forest models using Yahoo Finance 5-minute candles. "
-    "Signals refresh every 5 minutes and use completed candles."
+    "Your saved Random Forest models trained on five years of daily candles. "
+    "Signals forecast the next daily candle."
 )
 
 pairs = {
@@ -36,38 +38,94 @@ features = [
 
 BASE_DIR = Path(__file__).resolve().parent
 
-@st.cache_resource(show_spinner=False)
+
 def load_saved_model(pair):
-    # FIX: accept both names - your files are forex_model_XXX.pkl
     candidates = [
         BASE_DIR / f"forex_model_{pair}.pkl",
         BASE_DIR / f"model_{pair}.pkl",
         BASE_DIR / f"model_{pair}.pkl".lower(),
     ]
-    path = None
-    for c in candidates:
-        if c.exists():
-            path = c
-            break
+    path = next((candidate for candidate in candidates if candidate.exists()), None)
     if path is None:
         raise FileNotFoundError(
-            f"No model file for {pair}. Looked for forex_model_{pair}.pkl and model_{pair}.pkl in {BASE_DIR}"
+            f"No saved model for {pair}; expected forex_model_{pair}.pkl in {BASE_DIR}."
         )
-    with open(path, "rb") as f:
-        obj = pickle.load(f)
-    if isinstance(obj, dict):
-        model = obj.get("model") or obj.get("clf") or obj.get("estimator") or obj
-        return model, obj.get("accuracy", None)
-    return obj, None
 
-@st.cache_data(ttl=300, show_spinner=False)
+    saved_model = joblib.load(path)
+    if isinstance(saved_model, dict):
+        model = (
+            saved_model.get("model")
+            or saved_model.get("clf")
+            or saved_model.get("estimator")
+            or saved_model
+        )
+        return (
+            model,
+            saved_model.get("accuracy"),
+            saved_model.get("trained_through"),
+            saved_model.get("training_rows"),
+        )
+    return saved_model, None, None, None
+
+
+def load_or_retrain_model(pair, data):
+    model_path = BASE_DIR / f"forex_model_{pair}.pkl"
+    latest_candle = data.index[-1].isoformat()
+
+    if model_path.exists():
+        model, accuracy, trained_through, training_rows = load_saved_model(pair)
+        if (
+            trained_through == latest_candle
+            and getattr(model, "n_features_in_", None) == len(features)
+        ):
+            return model, accuracy, training_rows, False
+
+    labeled_data = data.copy()
+    next_close = labeled_data["Close"].shift(-1)
+    labeled_data["Target"] = (
+        next_close > labeled_data["Close"]
+    ).where(next_close.notna())
+    labeled_data = labeled_data.dropna(subset=features + ["Target"])
+
+    split = int(len(labeled_data) * 0.8)
+    if split < 2 or split >= len(labeled_data):
+        raise ValueError(f"Not enough labeled daily candles to train {pair}.")
+
+    evaluation_model = RandomForestClassifier(n_estimators=100, random_state=42)
+    evaluation_model.fit(
+        labeled_data[features].iloc[:split],
+        labeled_data["Target"].iloc[:split].astype(int),
+    )
+    accuracy = float(
+        evaluation_model.score(
+            labeled_data[features].iloc[split:],
+            labeled_data["Target"].iloc[split:].astype(int),
+        )
+    )
+
+    model = RandomForestClassifier(n_estimators=100, random_state=42)
+    model.fit(labeled_data[features], labeled_data["Target"].astype(int))
+    model_data = {
+        "model": model,
+        "accuracy": accuracy,
+        "trained_through": latest_candle,
+        "training_rows": len(labeled_data),
+    }
+
+    temporary_path = model_path.with_suffix(".pkl.tmp")
+    joblib.dump(model_data, temporary_path)
+    os.replace(temporary_path, model_path)
+    return model, accuracy, len(labeled_data), True
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
 def load_history_yahoo(pair, yahoo_symbol):
     df = yf.download(
         yahoo_symbol,
-        period="5d",
-        interval="5m",
+        period="5y",
+        interval="1d",
         progress=False,
-        auto_adjust=False,
+        auto_adjust=True,
     )
     if df is None or df.empty:
         raise ValueError(f"No Yahoo data for {pair} ({yahoo_symbol})")
@@ -78,14 +136,16 @@ def load_history_yahoo(pair, yahoo_symbol):
     df.columns = [str(c).capitalize() for c in df.columns]
     if "Volume" not in df.columns:
         df["Volume"] = 0
-    df["Volume"] = 0
 
     if df.index.tz is None:
         df.index = df.index.tz_localize("UTC")
     else:
         df.index = df.index.tz_convert("UTC")
 
-    df = df[~df.index.duplicated(keep="last")].sort_index()
+    df = df[~df.index.duplicated(keep="first")].sort_index()
+    today_utc = pd.Timestamp.now(tz="UTC").date()
+    if not df.empty and df.index[-1].date() == today_utc:
+        df = df.iloc[:-1]
     return df
 
 def add_indicators(data):
@@ -99,7 +159,6 @@ def add_indicators(data):
     delta = data["Close"].diff()
     gain = delta.where(delta > 0, 0).rolling(14).mean()
     loss = -delta.where(delta < 0, 0).rolling(14).mean()
-    loss = loss.replace(0, 1e-10)
     data["RSI"] = 100 - (100 / (1 + (gain / loss)))
 
     data["Return"] = data["Close"].pct_change()
@@ -138,8 +197,8 @@ def price_text(pair, value):
 def build_candle_chart(data, pair, levels, support, resistance, direction):
     candles = data.tail(100)
     last_candle = candles.index[-1]
-    forecast_start = last_candle + pd.Timedelta(minutes=5)
-    forecast_end = forecast_start + pd.Timedelta(minutes=5)
+    forecast_start = last_candle + pd.offsets.BDay(1)
+    forecast_end = forecast_start + pd.Timedelta(days=1)
 
     figure = go.Figure()
     figure.add_trace(
@@ -271,7 +330,7 @@ def build_candle_chart(data, pair, levels, support, resistance, direction):
     price_range = max(price_values) - min(price_values)
     padding = price_range * 0.08 if price_range > 0 else 0.0001
     figure.update_layout(
-        title={"text": f"{pair} · 5-minute candles and prediction", "x": 0.01},
+        title={"text": f"{pair} · daily candles and next-day prediction", "x": 0.01},
         template="plotly_white",
         height=620,
         hovermode="x unified",
@@ -279,11 +338,11 @@ def build_candle_chart(data, pair, levels, support, resistance, direction):
         legend={"orientation": "h", "x": 0, "y": 1.02},
         xaxis={
             "type": "date",
-            "range": [candles.index[0], forecast_end + pd.Timedelta(minutes=20)],
+            "range": [candles.index[0], forecast_end + pd.Timedelta(days=3)],
             "rangeslider": {"visible": False},
             "showgrid": True,
             "gridcolor": "#eeeeee",
-            "tickformat": "%H:%M",
+            "tickformat": "%b %d",
         },
         yaxis={
             "title": "Price",
@@ -295,32 +354,27 @@ def build_candle_chart(data, pair, levels, support, resistance, direction):
     )
     return figure
 
-@st.fragment(run_every="300s")
+@st.fragment(run_every="3600s")
 def render_signals():
     st.caption(
-        "Using Yahoo Finance 5-minute candles (works in Nigeria, no API key). "
-        "Saved .pkl models are loaded, not retrained. Data refreshes every 5 minutes."
+        "Using your saved .pkl models with five years of daily Yahoo Finance candles. "
+        "Models retrain and overwrite their .pkl files when a new completed daily "
+        "candle arrives; data refreshes hourly."
     )
 
     for name, yahoo_symbol in pairs.items():
         with st.spinner(f"Analyzing {name}..."):
             try:
-                model, saved_accuracy = load_saved_model(name)
-            except FileNotFoundError as e:
-                st.error(str(e))
-                continue
-            except Exception as e:
-                st.error(f"Could not load model for {name}: {e}")
-                continue
-
-            try:
                 raw_data = load_history_yahoo(name, yahoo_symbol)
                 data = add_indicators(raw_data)
                 if data.empty:
-                    st.error(f"No usable 5-minute Yahoo history for {name}.")
+                    st.error(f"No usable daily Yahoo history for {name}.")
                     continue
+                model, saved_accuracy, training_rows, retrained = (
+                    load_or_retrain_model(name, data)
+                )
             except Exception as e:
-                st.error(f"Could not analyze {name} with Yahoo data: {e}")
+                st.error(f"Could not prepare the daily model for {name}: {e}")
                 continue
 
         latest = data.iloc[-1]
@@ -342,7 +396,7 @@ def render_signals():
             direction = "NO TRADE"
 
         latest_time = data.index[-1]
-        next_entry_time = latest_time + pd.Timedelta(minutes=5)
+        next_entry_time = latest_time + pd.offsets.BDay(1)
         signal_background = {
             "BUY": "#159a55",
             "SELL": "#dc3545",
@@ -355,11 +409,14 @@ def render_signals():
             f'display: inline-block;">{direction}</span></h3>',
             unsafe_allow_html=True,
         )
-        acc_text = f"{saved_accuracy:.1%}" if saved_accuracy is not None else "Saved model"
+        model_label = f"Saved model: forex_model_{name}.pkl"
+        if saved_accuracy is not None:
+            model_label += f" · holdout accuracy: {saved_accuracy:.1%}"
+        model_status = "retrained now" if retrained else "current"
         st.caption(
-            f"Latest 5-min candle: {latest_time:%Y-%m-%d %H:%M %Z} · "
-            f"Next 5-min prob: up {up_probability:.1%}, down {1 - up_probability:.1%} · "
-            f"Model: forex_model_{name}.pkl ({acc_text}) · "
+            f"Latest completed daily candle: {latest_time:%Y-%m-%d} · "
+            f"Next-day probability: up {up_probability:.1%}, down {1 - up_probability:.1%} · "
+            f"{model_label} ({model_status}, {training_rows:,} training candles) · "
             f"Candles: {len(data):,} · "
             f"History: {data.index[0]:%Y-%m-%d} to {data.index[-1]:%Y-%m-%d} UTC"
         )
@@ -385,13 +442,13 @@ def render_signals():
         st.markdown(
             "\n".join(
                 [
-                    f"- **10 / 50-bar trend (5-min):** {trend} "
+                    f"- **10 / 50-day trend:** {trend} "
                     f"(SMA 10: {price_text(name, latest['SMA_10'])}; "
                     f"SMA 50: {price_text(name, latest['SMA_50'])})",
                     f"- **Price vs EMA 20:** {ema_position} ({price_text(name, latest['EMA_20'])})",
                     f"- **RSI (14):** {rsi:.1f} — {rsi_reading}",
-                    f"- **ATR (14):** {price_text(name, atr)} average 5-min range",
-                    f"- **20-bar support / resistance (100 mins):** "
+                    f"- **ATR (14):** {price_text(name, atr)} average daily range",
+                    f"- **20-day support / resistance:** "
                     f"{price_text(name, support)} / {price_text(name, resistance)}",
                     f"- **Model direction:** {direction} (BUY >55%, SELL <45%, else no trade)",
                 ]
@@ -403,14 +460,14 @@ def render_signals():
 
         if levels:
             st.info(
-                f"Entry window: next 5-min candle (about {next_entry_time:%H:%M %Z}) "
+                f"Entry window: next daily candle (about {next_entry_time:%Y-%m-%d}) "
                 f"if {direction} still applies. Reference entry {price_text(name, entry)} "
                 "is not a guaranteed fill. Use SL/TP as levels. Reassess on refresh."
             )
         else:
             st.info("No entry now: probability between 45% and 55%. Wait for clearer signal.")
         st.caption(
-            "TP1/TP2/TP3 are 1R/2R/3R, 1R = 1.5 x 14-bar ATR on 5-min candles. "
+            "TP1/TP2/TP3 are 1R/2R/3R, 1R = 1.5 x 14-day ATR. "
             "Probabilities do not guarantee future results."
         )
         st.divider()
