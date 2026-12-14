@@ -12,7 +12,7 @@ st.set_page_config(page_title="Forex AI Signals", page_icon="📈")
 st.title("📈 Forex AI - Daily Signals")
 st.write(
     "Your saved Random Forest models trained on five years of daily candles. "
-    "Signals forecast the next daily candle."
+    "Signals forecast the next trading day's direction."
 )
 
 pairs = {
@@ -68,7 +68,12 @@ def load_saved_model(pair):
     return saved_model, None, None, None
 
 
-def load_or_retrain_model(pair, data, force_retrain=False):
+def load_or_retrain_model(
+    pair,
+    data,
+    force_retrain=False,
+    prediction_horizon_days=1,
+):
     model_path = BASE_DIR / f"forex_model_{pair}.pkl"
     latest_candle = data.index[-1].isoformat()
     model_load_error = None
@@ -87,10 +92,10 @@ def load_or_retrain_model(pair, data, force_retrain=False):
                     return model, accuracy, training_rows, False, None
 
     labeled_data = data.copy()
-    next_close = labeled_data["Close"].shift(-1)
     labeled_data["Target"] = (
-        next_close > labeled_data["Close"]
-    ).where(next_close.notna())
+        labeled_data["Close"].shift(-prediction_horizon_days)
+        > labeled_data["Close"]
+    )
     labeled_data = labeled_data.dropna(subset=features + ["Target"])
 
     split = int(len(labeled_data) * 0.8)
@@ -116,6 +121,7 @@ def load_or_retrain_model(pair, data, force_retrain=False):
         "accuracy": accuracy,
         "trained_through": latest_candle,
         "training_rows": len(labeled_data),
+        "prediction_horizon_days": prediction_horizon_days,
     }
 
     temporary_path = model_path.with_suffix(".pkl.tmp")
@@ -135,6 +141,33 @@ def load_history_yahoo(pair, yahoo_symbol):
     )
     if df is None or df.empty:
         raise ValueError(f"No Yahoo data for {pair} ({yahoo_symbol})")
+
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+
+    df.columns = [str(c).capitalize() for c in df.columns]
+    if "Volume" not in df.columns:
+        df["Volume"] = 0
+
+    if df.index.tz is None:
+        df.index = df.index.tz_localize("UTC")
+    else:
+        df.index = df.index.tz_convert("UTC")
+
+    df = df[~df.index.duplicated(keep="first")].sort_index()
+    return df
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_history_yahoo_intraday(pair, yahoo_symbol):
+    df = yf.download(
+        yahoo_symbol,
+        period="60d",
+        interval="5m",
+        progress=False,
+        auto_adjust=False,
+    )
+    if df is None or df.empty:
+        raise ValueError(f"No 5-minute Yahoo data for {pair} ({yahoo_symbol})")
 
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
@@ -184,7 +217,7 @@ def add_indicators(data):
 def make_trade_levels(entry, atr, direction):
     if direction == "NO TRADE":
         return {}
-    risk_distance = atr * 1.5
+    risk_distance = atr * 0.5
     sign = 1 if direction == "BUY" else -1
     return {
         "Stop Loss": entry - sign * risk_distance,
@@ -201,7 +234,7 @@ def build_candle_chart(data, pair, levels, support, resistance, direction):
     candles = data.tail(100)
     last_candle = candles.index[-1]
     forecast_start = last_candle + pd.offsets.BDay(1)
-    forecast_end = forecast_start + pd.Timedelta(days=1)
+    forecast_end = forecast_start
 
     figure = go.Figure()
     figure.add_trace(
@@ -333,7 +366,7 @@ def build_candle_chart(data, pair, levels, support, resistance, direction):
     price_range = max(price_values) - min(price_values)
     padding = price_range * 0.08 if price_range > 0 else 0.0001
     figure.update_layout(
-        title={"text": f"{pair} · daily candles and next-day prediction", "x": 0.01},
+        title={"text": f"{pair} · daily candles and next-trading-day prediction", "x": 0.01},
         template="plotly_white",
         height=620,
         hovermode="x unified",
@@ -360,9 +393,8 @@ def build_candle_chart(data, pair, levels, support, resistance, direction):
 @st.fragment(run_every="3600s")
 def render_signals():
     st.caption(
-        "Using your saved .pkl models with five years of daily Yahoo Finance candles. "
-        "Models retrain and overwrite their .pkl files when a new latest available "
-        "daily candle arrives; data refreshes hourly."
+        "Using five years of daily Yahoo Finance candles with a "
+        "next-trading-day prediction horizon."
     )
 
     for name, yahoo_symbol in pairs.items():
@@ -374,15 +406,19 @@ def render_signals():
                     st.error(f"No usable daily Yahoo history for {name}.")
                     continue
                 model, saved_accuracy, training_rows, retrained, model_load_error = (
-                    load_or_retrain_model(name, data)
+                    load_or_retrain_model(
+                        name,
+                        data,
+                        prediction_horizon_days=1,
+                    )
                 )
             except Exception as e:
-                st.error(f"Could not prepare the daily model for {name}: {e}")
+                st.error(f"Could not prepare the next-trading-day model for {name}: {e}")
                 continue
             if model_load_error:
                 st.warning(
                     f"The saved model for {name} could not be loaded "
-                    f"({model_load_error}); it was retrained from daily data."
+                    f"({model_load_error}); it was retrained for the next-trading-day horizon."
                 )
 
         latest = data.iloc[-1]
@@ -422,8 +458,8 @@ def render_signals():
             model_label += f" · holdout accuracy: {saved_accuracy:.1%}"
         model_status = "retrained now" if retrained else "current"
         st.caption(
-            f"Latest available daily candle: {latest_time:%Y-%m-%d} · "
-            f"Next-day probability: up {up_probability:.1%}, down {1 - up_probability:.1%} · "
+            f"Latest available daily candle: {latest_time:%Y-%m-%d} UTC · "
+            f"Next-trading-day probability: up {up_probability:.1%}, down {1 - up_probability:.1%} · "
             f"{model_label} ({model_status}, {training_rows:,} training candles) · "
             f"Candles: {len(data):,} · "
             f"History: {data.index[0]:%Y-%m-%d} to {data.index[-1]:%Y-%m-%d} UTC"
@@ -468,14 +504,17 @@ def render_signals():
 
         if levels:
             st.info(
-                f"Entry window: next daily candle (about {next_entry_time:%Y-%m-%d}) "
-                f"if {direction} still applies. Reference entry {price_text(name, entry)} "
-                "is not a guaranteed fill. Use SL/TP as levels. Reassess on refresh."
+                f"Prediction window: next trading day (about {next_entry_time:%Y-%m-%d} UTC). "
+                f"Reference entry {price_text(name, entry)} is not a guaranteed fill. "
+                "This is a model prediction, not a guarantee of profit. Use SL/TP and reassess on refresh."
             )
         else:
-            st.info("No entry now: probability between 45% and 55%. Wait for clearer signal.")
+            st.info(
+                "No entry: the model is not confident enough. "
+                "Wait until the up probability is above 55% or below 45%."
+            )
         st.caption(
-            "TP1/TP2/TP3 are 1R/2R/3R, 1R = 1.5 x 14-day ATR. "
+                    "TP1/TP2/TP3 are 1R/2R/3R, 1R = 0.5 x 14-day ATR. "
             "Probabilities do not guarantee future results."
         )
         st.divider()

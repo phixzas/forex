@@ -10,6 +10,7 @@ pairs = {
 }
 
 features = ['Open','High','Low','Close','Volume','SMA_10','SMA_50','EMA_20','RSI','Return','Prev_Close','Prev_Return']
+PREDICTION_HORIZON_DAYS = 1
 
 for name, ticker in pairs.items():
     print(f"\n--- Training {name} ---")
@@ -28,7 +29,9 @@ for name, ticker in pairs.items():
     df['Return'] = df['Close'].pct_change()
     df['Prev_Close'] = df['Close'].shift(1)
     df['Prev_Return'] = df['Return'].shift(1)
-    df['Target'] = (df['Close'].shift(-1) > df['Close']).astype(int)
+    df['Target'] = (
+        df['Close'].shift(-PREDICTION_HORIZON_DAYS) > df['Close']
+    ).astype(int)
     df = df.dropna()
 
     X = df[features]
@@ -46,13 +49,14 @@ for name, ticker in pairs.items():
     pred = (proba > 0.55).astype(int)
     strat = (pred * df.iloc[split:]['Return']).sum()
 
-    print(f"{name} Accuracy: {acc:.2%}, Backtest (0.55): {strat:.2%}")
+    print(f"{name} Accuracy: {acc:.2%}, Backtest (55%): {strat:.2%}")
 
     # Save each model
     joblib.dump(model, f"forex_model_{name}.pkl")
 
     # Tomorrow signal
     proba_tomorrow = model.predict_proba(X.iloc[[-1]])[0][1]
-    print(f"{name} Tomorrow Up Prob: {proba_tomorrow:.2%} -> {'BUY' if proba_tomorrow > 0.55 else 'NO TRADE'}")
+    signal = "BUY" if proba_tomorrow > 0.55 else "SELL" if proba_tomorrow < 0.45 else "NO TRADE"
+    print(f"{name} Next-Trading-Day Up Prob: {proba_tomorrow:.2%} -> {signal}")
 
 print("\nDone! 3 models saved.")
