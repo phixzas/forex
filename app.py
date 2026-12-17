@@ -444,7 +444,7 @@ def render_signals():
         signal_background = {
             "BUY": "#159a55",
             "SELL": "#dc3545",
-            "NO TRADE": "#d7d9de",
+            "NO TRADE": "#d9d5da",
         }[direction]
 
         st.markdown(
